@@ -1,3 +1,41 @@
+// ==PREPROCESSOR==
+// @name "Lyrics Show"
+// @author "paihu"
+// @version "0.2"
+// ==/PREPROCESSOR==
+
+/**
+ * foo_js_panel runs this file through its JScript Panel 3 layer, but does not
+ * ship JScript Panel 3's helpers.txt. These are the parts of it used here.
+ */
+/* eslint-disable no-var, @typescript-eslint/prefer-as-const -- must match the global var types */
+var RGB = (r: number, g: number, b: number): number =>
+  0xff000000 | (r << 16) | (g << 8) | b;
+var setAlpha = (colour: number, a: number): number =>
+  (colour & 0x00ffffff) | (a << 24);
+
+var DWRITE_FONT_STYLE_NORMAL: 0 = 0;
+var DWRITE_FONT_STYLE_ITALIC: 2 = 2;
+var DWRITE_FONT_STRETCH_NORMAL: 5 = 5;
+var DWRITE_TEXT_ALIGNMENT_CENTER: 2 = 2;
+var DWRITE_PARAGRAPH_ALIGNMENT_CENTER: 2 = 2;
+var DWRITE_WORD_WRAPPING_WRAP: 0 = 0;
+
+var MF_STRING: 0x00000000 = 0x00000000;
+var MF_ENABLED: 0x00000000 = 0x00000000;
+var MF_UNCHECKED: 0x00000000 = 0x00000000;
+var MF_DISABLED: 0x00000002 = 0x00000002;
+var MF_CHECKED: 0x00000008 = 0x00000008;
+
+var VK_RETURN: 0x0d = 0x0d;
+var VK_LEFT: 0x25 = 0x25;
+var VK_UP: 0x26 = 0x26;
+var VK_RIGHT: 0x27 = 0x27;
+var VK_DOWN: 0x28 = 0x28;
+/* eslint-enable no-var, @typescript-eslint/prefer-as-const */
+
+const PLAYBACK_STOP_STARTING_ANOTHER = 2;
+
 const RGBRe = /^#[0-9a-fA-F]{6}$/;
 const TimeTagRe = /\[([\d.:]+)\]/;
 const TimeTagAllRe = /\[([\d.:]+)\]/g;
@@ -6,7 +44,6 @@ const parseRGB = (str: string): number | undefined => {
   if (!str.match(RGBRe)) return;
   return 0xff000000 & parseInt(str.substring(1), 16);
 };
-const ws = new ActiveXObject("WScript.Shell");
 
 type LyricsTags = "LYRICS" | "UNSYNCED LYRICS";
 type LyricsFileType = "txt" | "lrc";
@@ -278,6 +315,7 @@ const obj: {
   height: number;
   width: number;
   albumArt?: IJSImage;
+  rotatedArt?: { key: string; image: IJSImage };
   lyrics: {
     raw: string[];
     view: string[];
@@ -316,7 +354,7 @@ const obj: {
   lyricsOrder: ["LYRICS", "lrc", "UNSYNCED LYRICS", "txt"],
   lyricsSearchPath: window.GetProperty<string>(
     "Panel.SearchPath",
-    ws.SpecialFolders.Item("Desktop")
+    `${fb.ProfilePath}LyricsShow\\lyrics\\`
   ),
   lyricsEditStepTime: window.GetProperty("Panel.Edit.stepTime", 14),
   lyricsEditSeekStepTime: window.GetProperty("Panel.Edit.SeekTime", 5000),
@@ -455,6 +493,7 @@ const setScrollPosition = (step: number) => {
 const loadTrackObj = (handle: IMetadbHandle) => {
   obj.step = 0;
   obj.albumArt?.Dispose();
+  releaseRotatedArt();
   obj.albumArt = handle.GetAlbumArtEmbedded() ?? undefined;
   obj.lyrics = getLyrics(handle);
   obj.lyricsIsSync = obj.lyrics.time.some((time) => {
@@ -467,6 +506,7 @@ const loadTrackObj = (handle: IMetadbHandle) => {
 };
 const releaseTrackObj = () => {
   obj.albumArt?.Dispose();
+  releaseRotatedArt();
   obj.albumArt = undefined;
 
   releaseLyricsLayouts(obj.lyricsLayout);
@@ -552,9 +592,42 @@ const generateLyricsHighlightImage = () => {
     obj.lyricsHighlightImage.ReleaseGraphics();
   }
 };
+const calcLyricsTextWidth = (str: string) =>
+  utils.CalcTextWidth(
+    str,
+    fonts.text.name,
+    fonts.text.size,
+    fonts.text.weight as DWRITE_FONT_WEIGHT,
+    fonts.text.style,
+    fonts.text.stretch
+  );
+/**
+ * foo_js_panel measures wrapped text by breaking at spaces only, but draws it
+ * breaking anywhere in Japanese text. Break lines here so both agree.
+ */
+const WrapTokenRe = /[!-~\u00a0-\u024f]+|\s+|[\ud800-\udbff][\udc00-\udfff]|[^]/g;
+const wrapText = (str: string, width: number) => {
+  if (width <= 0 || calcLyricsTextWidth(str) <= width) return str;
+  const lines: string[] = [];
+  let line = "";
+  const push = (token: string) => {
+    if (line !== "" && calcLyricsTextWidth(line + token) > width) {
+      lines.push(line.replace(/\s+$/, ""));
+      line = token.replace(/^\s+/, "");
+    } else {
+      line += token;
+    }
+  };
+  (str.match(WrapTokenRe) || []).forEach((token) => {
+    if (calcLyricsTextWidth(token) > width) token.split("").forEach(push);
+    else push(token);
+  });
+  lines.push(line);
+  return lines.join("\n");
+};
 const generateLyricsLayout = (str: string) => {
   return utils.CreateTextLayout(
-    str,
+    wrapText(str, obj.width),
     fonts.text.name,
     fonts.text.size,
     fonts.text.weight,
@@ -593,6 +666,74 @@ const stopTimer = () => {
   window.ClearInterval(obj.timer);
 };
 
+const releaseRotatedArt = () => {
+  obj.rotatedArt?.image.Dispose();
+  obj.rotatedArt = undefined;
+};
+/**
+ * foo_js_panel ignores DrawImage's angle, so rotate here: quarter turns first,
+ * then the remaining +-45 degrees as three shears drawn in 1px strips.
+ * The result is a square image with the rotated one at its centre.
+ */
+const rotateImage = (
+  image: IJSImage,
+  width: number,
+  height: number,
+  angle: number
+) => {
+  const quarters = Math.round(angle / 90);
+  const rad = ((angle - quarters * 90) * Math.PI) / 180;
+  const size = Math.ceil(width + height);
+  const center = size / 2;
+
+  let current = utils.CreateImage(size, size);
+  current
+    .GetGraphics()
+    .DrawImage(
+      image,
+      Math.floor((size - width) / 2),
+      Math.floor((size - height) / 2),
+      width,
+      height,
+      0,
+      0,
+      image.Width,
+      image.Height
+    );
+  current.ReleaseGraphics();
+  const turn = ((quarters % 4) + 4) % 4;
+  if (turn !== 0) current.FlipRotate(turn);
+  if (Math.abs(rad) < 0.0001) return current;
+
+  const shear = (factor: number, horizontal: boolean) => {
+    const next = utils.CreateImage(size, size);
+    const gr = next.GetGraphics();
+    for (let i = 0; i < size; i++) {
+      const shift = factor * (i + 0.5 - center);
+      if (horizontal) gr.DrawImage(current, shift, i, size, 1, 0, i, size, 1);
+      else gr.DrawImage(current, i, shift, 1, size, i, 0, 1, size);
+    }
+    next.ReleaseGraphics();
+    current.Dispose();
+    current = next;
+  };
+  shear(-Math.tan(rad / 2), true);
+  shear(Math.sin(rad), false);
+  shear(-Math.tan(rad / 2), true);
+  return current;
+};
+const getRotatedArt = (width: number, height: number, angle: number) => {
+  const key = [width, height, angle].join();
+  if (obj.rotatedArt?.key !== key) {
+    releaseRotatedArt();
+    obj.rotatedArt = {
+      key,
+      image: rotateImage(obj.albumArt!, width, height, angle),
+    };
+  }
+  return obj.rotatedArt!.image;
+};
+
 const renderAlbumArt = (gr: IJSGraphics) => {
   if (obj.albumArt) {
     const size = calcImageSize(
@@ -602,6 +743,24 @@ const renderAlbumArt = (gr: IJSGraphics) => {
       LyricsView.background.stretch,
       LyricsView.background.keepAspectRatio
     )!;
+    if (size.width < 1 || size.height < 1) return;
+    const angle = Number(LyricsView.background.angle) % 360;
+    if (angle) {
+      const art = getRotatedArt(size.width, size.height, angle);
+      gr.DrawImage(
+        art,
+        Math.round(size.x + (size.width - art.Width) / 2),
+        Math.round(size.y + obj.padding + (size.height - art.Height) / 2),
+        art.Width,
+        art.Height,
+        0,
+        0,
+        art.Width,
+        art.Height,
+        LyricsView.background.opacity
+      );
+      return;
+    }
     gr.DrawImage(
       obj.albumArt,
       size.x,
@@ -612,8 +771,7 @@ const renderAlbumArt = (gr: IJSGraphics) => {
       0,
       obj.albumArt.Width,
       obj.albumArt.Height,
-      LyricsView.background.opacity,
-      LyricsView.background.angle
+      LyricsView.background.opacity
     );
   }
 };
@@ -705,7 +863,9 @@ const renderEditBackground = (
   colour = colors.editBackground
 ) => {
   gr.FillRectangle(0, 0, obj.width, obj.height, colour);
-  const h = obj.lyricsLayout[0].CalcTextHeight(100000000000000);
+  const ruler = generateLyricsLayout("A");
+  const h = ruler.CalcTextHeight(obj.width);
+  releaseLyricsLayouts(ruler);
   for (let i = 0; i < obj.height; i += h) {
     gr.DrawLine(
       0 + obj.padding,
@@ -725,18 +885,10 @@ const renderEditLyrics = (gr: IJSGraphics) => {
   let pos = 0;
   for (let i = currentLine - 2; i < obj.lyrics.view.length; i++) {
     const time = obj.lyrics.time[i] || 0;
-    const layout = utils.CreateTextLayout(
+    const layout = generateLyricsLayout(
       `${i > -2 && time !== -1 ? `[${timeToTimeTag(time)}] ` : ""}${
         obj.lyrics.view[i] || ""
-      }`,
-      fonts.text.name,
-      fonts.text.size,
-      fonts.text.weight,
-      fonts.text.style,
-      fonts.text.stretch,
-      DWRITE_TEXT_ALIGNMENT_CENTER,
-      DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-      DWRITE_WORD_WRAPPING_WRAP
+      }`
     );
     if (i === currentLine) {
       gr.FillRectangle(
@@ -766,18 +918,10 @@ const renderEditViewLyrics = (gr: IJSGraphics) => {
   let pos = 0;
   for (let i = currentLine - 2; i < obj.lyrics.view.length; i++) {
     const time = obj.lyrics.time[i] || 0;
-    const layout = utils.CreateTextLayout(
+    const layout = generateLyricsLayout(
       `${i >= -1 && time !== -1 ? `[${timeToTimeTag(time)}] ` : ""}${
         obj.lyrics.view[i] || ""
-      }`,
-      fonts.text.name,
-      fonts.text.size,
-      fonts.text.weight,
-      fonts.text.style,
-      fonts.text.stretch,
-      DWRITE_TEXT_ALIGNMENT_CENTER,
-      DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-      DWRITE_WORD_WRAPPING_WRAP
+      }`
     );
     if (i === currentLine) {
       gr.FillRectangle(
@@ -978,13 +1122,17 @@ const mainMenuItem = [
       const path = `${obj.lyricsSearchPath}${normalizePath(artist)}`;
       fileInfo.Dispose();
       handle?.Dispose();
-      if (utils.IsFolder(path)) ws.Exec(`explorer ${path}`);
+      if (utils.IsFolder(path)) utils.Run("explorer", `"${path}"`);
     },
   },
   {
     sub: [...fontMenuItems, ...colorMenuItems, ...styleItems],
     func: () => {},
     caption: "text",
+  },
+  {
+    caption: "Properties",
+    func: () => window.ShowProperties(),
   },
 ];
 
@@ -1144,7 +1292,7 @@ const editMenuItem = [
       const path = `${obj.lyricsSearchPath}${normalizePath(artist)}`;
       fileInfo.Dispose();
       handle?.Dispose();
-      if (utils.IsFolder(path)) ws.Exec(`explorer ${path}`);
+      if (utils.IsFolder(path)) utils.Run("explorer", `"${path}"`);
     },
   },
   {
@@ -1189,7 +1337,7 @@ const on_playback_new_track = (handle: IMetadbHandle) => {
   window.Repaint();
 };
 const on_playback_stop = (reason: number) => {
-  if (reason !== PlaybackStopReason.starting_another) {
+  if (reason !== PLAYBACK_STOP_STARTING_ANOTHER) {
     stopTimer();
     releaseTrackObj();
     obj.mode = "View";
@@ -1208,6 +1356,7 @@ const on_size = () => {
   obj.width = window.Width;
   switch (obj.mode) {
     case "View":
+      generateLyricsLayouts();
       calcLyricsLineY();
       generateLyricsImage();
       generateLyricsShadowImage();
