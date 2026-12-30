@@ -48,7 +48,7 @@ const getTitle = (handle: IFileInfo) => {
 };
 
 const normalizePath = (base: string): string => {
-  return base.replace("*", "＊").replace(":", "：");
+  return base.replace("*", "＊").replace(":", "：").replace("?","？");
 };
 const getLyrics = (handle: IMetadbHandle) => {
   const lyrics: {
